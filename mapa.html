@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mapa de Gamut - Pixel Place</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #111827;
+            color: #f3f4f6;
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            overflow: hidden;
+        }
+
+        .container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 20px;
+        }
+
+        h1 {
+            color: #6366f1;
+            margin: 0;
+            font-size: 1.2rem;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+        }
+
+        canvas {
+            background: #000;
+            border-radius: 12px;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            cursor: crosshair;
+        }
+
+        .controls {
+            width: 320px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        label {
+            font-size: 0.8rem;
+            color: #9ca3af;
+            display: flex;
+            justify-content: space-between;
+        }
+
+        input[type="range"] {
+            -webkit-appearance: none;
+            appearance: none;
+            appearance: none;
+            width: 100%;
+            height: 6px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 3px;
+            outline: none;
+        }
+
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: #fff;
+            cursor: pointer;
+            box-shadow: 0 0 10px rgba(0, 0, 0, 0.3);
+        }
+
+        /* Hue Gradient for Slider */
+        #hueSlider {
+            background: linear-gradient(to right,
+                    #f00 0%, #ff0 17%, #0f0 33%,
+                    #0ff 50%, #00f 67%, #f0f 83%, #f00 100%);
+        }
+
+        #info {
+            height: 40px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 0.9rem;
+        }
+
+        .swatch {
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            border: 1px solid rgba(255, 255, 255, 0.3);
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="container">
+        <h1>Mapa de Colores Posibles</h1>
+
+        <canvas id="mapCanvas" width="320" height="320"></canvas>
+
+        <div class="controls">
+            <label>
+                <span>HUE (Matiz)</span>
+                <span id="hueVal">0°</span>
+            </label>
+            <input type="range" id="hueSlider" min="0" max="360" value="0">
+
+            <div id="info">
+                <div class="swatch" id="previewSwatch" style="background-color: transparent;"></div>
+                <span id="hexCode">Selecciona un color...</span>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- CONFIG & UTILS (Ported from main.js) ---
+        const CONFIG = {
+            colors: ['#00FFFF', '#FF00FF', '#FFFF00', '#FFFFFF']
+        };
+
+        function hexToRgb(hex) {
+            const r = parseInt(hex.slice(1, 3), 16);
+            const g = parseInt(hex.slice(3, 5), 16);
+            const b = parseInt(hex.slice(5, 7), 16);
+            return { r, g, b };
+        }
+
+        function rgbToHex(r, g, b) {
+            return "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
+        }
+
+        function mixColors(baseHex, brushHex) {
+            const base = hexToRgb(baseHex);
+            const brush = hexToRgb(brushHex);
+
+            if (brushHex.toUpperCase() === '#FFFFFF' || (brush.r > 240 && brush.g > 240 && brush.b > 240)) {
+                let alpha = 0.5;
+                return rgbToHex(
+                    Math.min(255, Math.round(base.r + (255 - base.r) * alpha)),
+                    Math.min(255, Math.round(base.g + (255 - base.g) * alpha)),
+                    Math.min(255, Math.round(base.b + (255 - base.b) * alpha))
+                );
+            }
+
+            // CMY / Subtractive Darken Mix
+            const alpha = 0.15;
+            const targetR = Math.min(base.r, brush.r);
+            const targetG = Math.min(base.g, brush.g);
+            const targetB = Math.min(base.b, brush.b);
+
+            return rgbToHex(
+                Math.round(base.r + (targetR - base.r) * alpha),
+                Math.round(base.g + (targetG - base.g) * alpha),
+                Math.round(base.b + (targetB - base.b) * alpha)
+            );
+        }
+
+        // --- PALETTE GENERATION ---
+        let reachablePalette = [];
+
+        async function generatePalette() {
+            // BFS to generate all reachable colors within N depth
+            // We store the full state in the queue: { hex, recipe }
+            const startColor = '#FFFFFF';
+            let currentLevel = [{ hex: startColor, recipe: [] }];
+
+            // We use a Map for seen to map Hex -> Recipe (optional: to find shortest path if we wanted)
+            // But simple Set of hex is enough to avoid cycles/dupes
+            const seen = new Set([startColor]);
+
+            // Initialize palette with White
+            reachablePalette = [{ hex: startColor, r: 255, g: 255, b: 255, recipe: [] }];
+
+            const MAX_DEPTH = 7;
+
+            // Show status
+            const infoDiv = document.getElementById('info');
+            // Check if status element exists, else create
+            let statusMsg = document.getElementById('genStatus');
+            if (!statusMsg) {
+                statusMsg = document.createElement('span');
+                statusMsg.style.fontSize = '0.7em';
+                statusMsg.style.color = '#6b7280';
+                statusMsg.style.marginLeft = 'auto';
+                statusMsg.id = 'genStatus';
+                infoDiv.appendChild(statusMsg);
+            }
+
+            for (let i = 0; i < MAX_DEPTH; i++) {
+                let nextLevel = [];
+                for (let base of currentLevel) {
+                    for (let brush of CONFIG.colors) {
+                        const mixed = mixColors(base.hex, brush);
+
+                        // Normalize case for comparison just in case
+                        const mixedKey = mixed.toUpperCase();
+
+                        if (!seen.has(mixedKey)) {
+                            seen.add(mixedKey);
+
+                            const newObj = {
+                                hex: mixed, // Keep original case
+                                ...hexToRgb(mixed),
+                                recipe: [...base.recipe, brush]
+                            };
+
+                            nextLevel.push(newObj);
+                            reachablePalette.push(newObj);
+                        }
+                    }
+                }
+                currentLevel = nextLevel;
+
+                // Allow UI to breathe
+                statusMsg.innerText = `Gen... Depth ${i + 1}`;
+                await new Promise(r => requestAnimationFrame(r));
+
+                if (currentLevel.length === 0) break;
+            }
+            console.log(`Generated ${reachablePalette.length} reachable colors.`);
+            statusMsg.innerText = `${reachablePalette.length} Colors`;
+            render();
+        }
+
+        generatePalette();
+
+        // --- RENDERING ---
+        const canvas = document.getElementById('mapCanvas');
+        const ctx = canvas.getContext('2d');
+        const slider = document.getElementById('hueSlider');
+
+        // HSL to RGB Helper
+        function hslToRgb(h, s, l) {
+            let r, g, b;
+            if (s === 0) {
+                r = g = b = l;
+            } else {
+                const hue2rgb = (p, q, t) => {
+                    if (t < 0) t += 1;
+                    if (t > 1) t -= 1;
+                    if (t < 1 / 6) return p + (q - p) * 6 * t;
+                    if (t < 1 / 2) return q;
+                    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
+                    return p;
+                };
+                const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+                const p = 2 * l - q;
+                r = hue2rgb(p, q, h + 1 / 3);
+                g = hue2rgb(p, q, h);
+                b = hue2rgb(p, q, h - 1 / 3);
+            }
+            return {
+                r: Math.round(r * 255),
+                g: Math.round(g * 255),
+                b: Math.round(b * 255)
+            };
+        }
+
+        function findNearestColor(targetR, targetG, targetB) {
+            let minDist = Infinity;
+            let best = '#000000';
+
+            // Linear search is fast enough approx 2-4k items
+            // Optimization: Skip loop if very far? No, simple Euclidean is fine.
+
+            for (let i = 0; i < reachablePalette.length; i++) {
+                const p = reachablePalette[i];
+                // Simple squared euclidean
+                const dist = (p.r - targetR) ** 2 + (p.g - targetG) ** 2 + (p.b - targetB) ** 2;
+                if (dist < minDist) {
+                    minDist = dist;
+                    best = p.hex;
+                    if (dist < 5) break; // Optimization: Close enough
+                }
+            }
+            return best;
+        }
+
+        const BLOCK_SIZE = 16; // Pixelation size
+
+        function render() {
+            const h = parseFloat(slider.value) / 360;
+            const w = canvas.width;
+            const height = canvas.height;
+
+            // Clear
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, w, height);
+
+            // Iterate blocks
+            for (let y = 0; y < height; y += BLOCK_SIZE) {
+                for (let x = 0; x < w; x += BLOCK_SIZE) {
+
+                    // Map x/y to Saturation/Lightness
+                    // Standard: x=Saturation (0..1), y=Lightness (1..0) OR Value
+                    // Let's use S-L for standard HSL color picker feel
+
+                    const s = x / w;
+                    // L goes from 1 (top) to 0 (bottom)? 
+                    // Usually top is White (L=100%), Bottom is Black (L=0%)
+                    const l = 1 - (y / height);
+
+                    const targetRGB = hslToRgb(h, s, l);
+
+                    const nearestHex = findNearestColor(targetRGB.r, targetRGB.g, targetRGB.b);
+
+                    ctx.fillStyle = nearestHex;
+                    ctx.fillRect(x, y, BLOCK_SIZE, BLOCK_SIZE);
+                }
+            }
+        }
+
+        // --- INTERACTION ---
+
+        let isRenderPending = false;
+        function requestRender() {
+            if (!isRenderPending) {
+                requestAnimationFrame(() => {
+                    render();
+                    isRenderPending = false;
+                });
+                isRenderPending = true;
+            }
+        }
+
+        slider.addEventListener('input', (e) => {
+            document.getElementById('hueVal').textContent = e.target.value + '°';
+            requestRender();
+        });
+
+        canvas.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+
+            // Get color at mouse pos
+            // Since we draw precise blocks, picking pixel is accurate
+            const p = ctx.getImageData(x, y, 1, 1).data;
+            const hex = rgbToHex(p[0], p[1], p[2]);
+
+            document.getElementById('previewSwatch').style.backgroundColor = hex;
+
+            // Find recipe for this exact color
+            // Since there can be duplicates or very close colors, we search in palette again? 
+            // Better: Pre-compute map or grid store? 
+            // For now, linear search for exact hex match is okay since palette is small (<10k)
+
+            const match = reachablePalette.find(c => c.hex === hex);
+            let text = hex.toUpperCase();
+
+            if (match && match.recipe.length > 0) {
+                // Shorten color names
+                const steps = match.recipe.map(c => {
+                    if (c === '#00FFFF') return '<span style="color:#00ffff">■</span>'; // Cyan
+                    if (c === '#FF00FF') return '<span style="color:#ff00ff">■</span>'; // Magenta
+                    if (c === '#FFFF00') return '<span style="color:#ffff00">■</span>'; // Yellow
+                    if (c === '#FFFFFF') return '<span style="color:#fff">□</span>'; // White
+                    return '?';
+                }).join(' ');
+                text += `  [ ${steps} ]`;
+            } else if (match && match.recipe.length === 0) {
+                text += " (Base)";
+            }
+
+            document.getElementById('hexCode').innerHTML = text;
+        });
+
+        // Initial Render
+        render();
+
+    </script>
+</body>
+
+</html>
